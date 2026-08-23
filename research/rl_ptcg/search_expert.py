@@ -96,6 +96,11 @@ def load_value_model(checkpoint_path, device="cpu"):
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
     model = PolicyValueNet(ModelConfig.from_dict(checkpoint["model_config"])).to(device)
     model.load_state_dict(checkpoint["model_state"])
+    training = checkpoint.get("training") or {}
+    model.use_opponent_features = not (
+        training.get("opponent_identity_model_features") is False
+        and training.get("exact_opponent_deck_model_features") is False
+    )
     model.eval()
     return model
 
@@ -110,9 +115,14 @@ def predict_public_value(
     except ImportError:
         from train_policy_value import matchup_index
     vector = torch.tensor([encode_state(observation, perspective_seat)], dtype=torch.float32, device=device)
-    matchup_ids = torch.tensor([matchup_index(matchup, model.config.matchup_names)], dtype=torch.long, device=device)
+    use_opponent_features = bool(getattr(model, "use_opponent_features", True))
+    matchup_ids = torch.tensor(
+        [matchup_index(matchup if use_opponent_features else "unknown", model.config.matchup_names)],
+        dtype=torch.long,
+        device=device,
+    )
     opponent_deck = None
-    if opponent_decklist is not None:
+    if use_opponent_features and opponent_decklist is not None:
         opponent_deck = torch.tensor([list(opponent_decklist)], dtype=torch.long, device=device)
     with torch.inference_mode():
         return float(model.predict_value(vector, matchup_ids, opponent_deck)[0])

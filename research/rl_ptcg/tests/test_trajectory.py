@@ -35,6 +35,15 @@ class TrajectoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             TrajectoryRecord("ep", 0, 0, record.state_vector, record.option_vectors, [1.0], None, None)
 
+    def test_rejects_duplicate_or_masked_action_indices(self):
+        with self.assertRaises(ValueError):
+            make_record(observation(), "duplicate", 0, [1, 0], [0, 0], [0, 0])
+        with self.assertRaises(ValueError):
+            make_record(
+                observation(), "masked", 0, [1, 0], [1], [1],
+                legal_action_mask=[True, False],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

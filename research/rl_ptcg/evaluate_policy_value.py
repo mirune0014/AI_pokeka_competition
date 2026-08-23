@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from functools import partial
 import json
 from pathlib import Path
 
@@ -77,8 +78,14 @@ def main():
     model.load_state_dict(checkpoint["model_state"])
     model.eval()
     records = load_records(args.data, None)
+    training = checkpoint.get("training") or {}
+    use_opponent_features = not (
+        training.get("opponent_identity_model_features") is False
+        and training.get("exact_opponent_deck_model_features") is False
+    )
     loader = DataLoader(Records(records), batch_size=args.batch_size, shuffle=False,
-                        collate_fn=collate, num_workers=0)
+                        collate_fn=partial(collate, use_opponent_features=use_opponent_features),
+                        num_workers=0)
     buckets = defaultdict(blank_metrics)
     first_decisions = defaultdict(blank_metrics)
     episodes = defaultdict(lambda: defaultdict(blank_metrics))

@@ -23,6 +23,15 @@ The root agent owns planning, experiment selection, evidence synthesis, document
   continuity, prize exchange, disruption, tactical conversion, and matchup
   results together. Do not optimize only a loss bucket or only a win-plan
   metric.
+- The user explicitly reauthorized one isolated research exception on
+  2026-08-24: `research/rl_ptcg` may run rule-trajectory imitation learning
+  followed by on-policy reinforcement learning. This does not replace or modify
+  the strongest rule-based submission path. Gold/public replay actions remain
+  forbidden as labels; replay assets are diagnosis/evaluation only. Exact
+  opponent deck lists and external opponent identities are metadata only and
+  must not enter model features or targets. Keep the Historical-Silver teacher
+  source separate from its protected evaluation copy, and do not package or
+  submit learned checkpoints without a later explicit decision.
 
 ## Model policy
 

@@ -15,6 +15,26 @@ except ImportError:
 JsonAction = Union[int, list[int], dict[str, Any], None]
 
 
+def raw_action_indices(action: JsonAction) -> list[int] | None:
+    """Return raw engine option indices, or ``None`` for semantic actions.
+
+    The public trajectory format still accepts semantic dictionaries used by
+    diagnostic tooling.  Training datasets produced by ``collect_trajectories``
+    use only raw indices and are validated more strictly before learning.
+    """
+    if action is None:
+        return []
+    if isinstance(action, bool):
+        return None
+    if isinstance(action, int):
+        return [action]
+    if isinstance(action, list) and all(
+        isinstance(value, int) and not isinstance(value, bool) for value in action
+    ):
+        return list(action)
+    return None
+
+
 @dataclass(frozen=True)
 class TrajectoryRecord:
     episode_id: str
@@ -25,6 +45,7 @@ class TrajectoryRecord:
     rule_scores: list[float]
     rule_action: JsonAction
     selected_action: JsonAction
+    legal_action_mask: list[bool] | None = None
     policy_target: bool = True
     value_weight: float = 1.0
     terminal: bool = False
@@ -47,6 +68,25 @@ class TrajectoryRecord:
         option_size = len(SCHEMA.option_feature_names)
         if any(len(vector) != option_size for vector in self.option_vectors):
             raise ValueError("option vector does not match the public encoding schema")
+        mask = self.legal_action_mask
+        if mask is None:
+            mask = [True] * len(self.option_vectors)
+            object.__setattr__(self, "legal_action_mask", mask)
+        if len(mask) != len(self.option_vectors) or any(
+            not isinstance(value, bool) for value in mask
+        ):
+            raise ValueError("legal_action_mask must contain one boolean per option")
+        for label, action in (
+            ("rule_action", self.rule_action),
+            ("selected_action", self.selected_action),
+        ):
+            indices = raw_action_indices(action)
+            if indices is None:
+                continue
+            if len(indices) != len(set(indices)):
+                raise ValueError(label + " contains duplicate option indices")
+            if any(index < 0 or index >= len(mask) or not mask[index] for index in indices):
+                raise ValueError(label + " selects an option outside legal_action_mask")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -79,6 +119,7 @@ def make_record(
     seed: int | None = None,
     perspective_seat: int | None = None,
     policy_target: bool = True,
+    legal_action_mask: Iterable[bool] | None = None,
 ) -> TrajectoryRecord:
     encoded: EncodedObservation = encode_observation(observation, perspective_seat)
     current = observation.get("current", {}) if isinstance(observation, dict) else getattr(observation, "current", {})
@@ -89,7 +130,13 @@ def make_record(
         episode_id=str(episode_id), step=int(step), seat=int(seat or 0),
         state_vector=encoded.state_vector, option_vectors=encoded.option_vectors,
         rule_scores=[float(score) for score in rule_scores], rule_action=rule_action,
-        selected_action=selected_action, policy_target=bool(policy_target),
+        selected_action=selected_action,
+        legal_action_mask=(
+            [True] * len(encoded.option_vectors)
+            if legal_action_mask is None
+            else [bool(value) for value in legal_action_mask]
+        ),
+        policy_target=bool(policy_target),
         terminal=bool(terminal), result=result,
         reward=None if reward is None else float(reward), matchup=matchup,
         opponent=opponent,

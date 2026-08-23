@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
+import hashlib
 import json
 import multiprocessing as mp
 from pathlib import Path
@@ -39,6 +40,83 @@ def parse_opponent(value: str) -> tuple[str, Path]:
     return name, Path(directory)
 
 
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def canonical_sha256(value: Any) -> str:
+    payload = json.dumps(
+        value, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("ascii")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def canonical_tree_sha256(directory: Path) -> str:
+    """Hash sorted ``path NUL size NUL UPPER_SHA LF`` receipt rows."""
+    root = directory.resolve()
+    files = sorted(
+        path
+        for path in root.rglob("*")
+        if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
+    )
+    rows = [
+        "%s\0%d\0%s\n"
+        % (
+            path.relative_to(root).as_posix(),
+            path.stat().st_size,
+            file_sha256(path).upper(),
+        )
+        for path in files
+    ]
+    return hashlib.sha256("".join(rows).encode("utf-8")).hexdigest().upper()
+
+
+def agent_receipt(directory: Path) -> dict[str, Any]:
+    """Bind a locally executable rule agent without hashing generated caches."""
+    root = directory.resolve()
+    files = []
+    for name in ("main.py", "deck.csv", "requirements.txt"):
+        path = root / name
+        if path.is_file():
+            files.append({"path": name, "bytes": path.stat().st_size, "sha256": file_sha256(path)})
+    if not any(row["path"] == "main.py" for row in files) or not any(
+        row["path"] == "deck.csv" for row in files
+    ):
+        raise FileNotFoundError("rule agent requires main.py and deck.csv: " + str(root))
+    return {"directory": str(root), "files": files, "receipt_sha256": canonical_sha256(files)}
+
+
+def engine_receipt(directory: Path) -> dict[str, Any]:
+    """Bind the seeded Python/native runtime surface used for collection."""
+    root = directory.resolve()
+    cg = root / "cg"
+    candidates = [cg / "game.py", cg / "api.py"]
+    candidates.extend(sorted(cg.glob("*.dll")))
+    candidates.extend(sorted(cg.glob("*.so")))
+    candidates.extend(sorted(cg.glob("*.dylib")))
+    files = [
+        {
+            "path": path.relative_to(root).as_posix(),
+            "bytes": path.stat().st_size,
+            "sha256": file_sha256(path),
+        }
+        for path in candidates
+        if path.is_file()
+    ]
+    if not any(row["path"] == "cg/game.py" for row in files) or len(files) < 3:
+        raise FileNotFoundError("seeded engine runtime is incomplete: " + str(root))
+    return {
+        "directory": str(root),
+        "files": files,
+        "receipt_sha256": canonical_sha256(files),
+        "canonical_tree_sha256": canonical_tree_sha256(root),
+    }
+
+
 def build_episode_specs(
     opponents: Iterable[tuple[str, Path]], games_per_opponent: int, seed: int
 ) -> list[dict[str, Any]]:
@@ -48,6 +126,7 @@ def build_episode_specs(
     count differs by at most one game for that opponent.
     """
     specs: list[dict[str, Any]] = []
+    seed_offset = 0
     for name, directory in opponents:
         for game_number in range(games_per_opponent):
             episode_number = len(specs)
@@ -57,8 +136,10 @@ def build_episode_specs(
                 "opponent": str(name),
                 "opponent_dir": str(Path(directory).resolve()),
                 "trainee_seat": game_number % 2,
-                "seed": int(seed) + episode_number,
+                # Both trainee seats in a pair use the identical engine seed.
+                "seed": int(seed) + seed_offset + game_number // 2,
             })
+        seed_offset += (games_per_opponent + 1) // 2
     return specs
 
 
@@ -143,7 +224,10 @@ def collect_episode(spec: dict[str, Any], baseline_dir: str, max_steps: int) -> 
         trainee_deck = read_deck(trainee_dir / "deck.csv")
         opponent_deck = read_deck(opponent_dir / "deck.csv")
         decks = [trainee_deck, opponent_deck] if trainee_seat == 0 else [opponent_deck, trainee_deck]
-        observation, start_data = battle_start(decks[0], decks[1])
+        # Never fall back to the stock unseeded BattleStart.  A TypeError here
+        # is an intentional hard failure proving that the configured engine is
+        # not suitable for reproducible learning data.
+        observation, start_data = battle_start(decks[0], decks[1], seed=seed)
     except Exception as exc:
         return [], {"episode_id": episode_id, "status": "error", "error": _error("start", exc)}
     if not observation:
@@ -221,7 +305,8 @@ def _worker(worker_id: int, specs: list[dict[str, Any]], config: dict[str, Any],
         except Exception as exc:
             records, summary = [], {"episode_id": spec["episode_id"], "status": "error", "records": 0,
                                     "error": _error("worker", exc)}
-        shard_records.extend(records)
+        if summary.get("status") == "complete":
+            shard_records.extend(records)
         summaries.append(summary)
     shard_name = "shard-%03d.jsonl" % worker_id
     write_jsonl(Path(config["output_dir"]) / shard_name, shard_records)
@@ -239,15 +324,33 @@ def build_manifest(config: dict[str, Any], worker_results: list[dict[str, Any]],
     for episode in episodes:
         status = str(episode["status"])
         counts[status] = counts.get(status, 0) + 1
-    return {
-        "format": "ptcg-public-trajectory-v2-deck-hypothesis",
+    manifest = {
+        "format": "ptcg-public-rule-trajectory-v3",
+        "provenance": {
+            "label_source": "local_rule_agent",
+            "gold_action_labels": False,
+            "replay_action_labels": False,
+            "upper_tier_replay_usage": "diagnostics_and_evaluation_only",
+            "strict_seeded_engine": True,
+        },
         "engine_dir": str(config["engine_dir"]), "baseline": str(config["baseline"]),
         "opponents": list(config["opponents"]), "seed": int(config["seed"]),
         "max_steps": int(config["max_steps"]), "workers": int(config["workers"]),
+        "source_receipts": dict(config.get("source_receipts") or {}),
         "episode_count": episode_count, "record_count": sum(result["records"] for result in results),
         "status_counts": counts, "shards": [{"worker": result["worker"], "path": result["shard"], "records": result["records"]} for result in results],
         "episodes": episodes,
     }
+    manifest["schedule_sha256"] = canonical_sha256([
+        {
+            "episode_id": episode.get("episode_id"),
+            "opponent": episode.get("opponent"),
+            "trainee_seat": episode.get("trainee_seat"),
+            "seed": episode.get("seed"),
+        }
+        for episode in episodes
+    ])
+    return manifest
 
 
 def parse_args() -> argparse.Namespace:
@@ -275,15 +378,31 @@ def main() -> None:
         opponents.extend((str(name), Path(path)) for name, path in payload.items())
     if not opponents:
         raise SystemExit("at least one --opponent or --opponent-json entry is required")
-    if args.games_per_opponent < 1 or args.workers < 1 or args.max_steps < 1:
-        raise SystemExit("games-per-opponent, workers, and max-steps must be positive")
+    if args.games_per_opponent < 2 or args.games_per_opponent % 2:
+        raise SystemExit("games-per-opponent must be a positive even number for paired seats")
+    if args.workers < 1 or args.max_steps < 1:
+        raise SystemExit("workers and max-steps must be positive")
+    if args.output_dir.exists() and any(args.output_dir.iterdir()):
+        raise SystemExit("output-dir must be empty: " + str(args.output_dir))
     args.output_dir.mkdir(parents=True, exist_ok=True)
     specs = build_episode_specs(opponents, args.games_per_opponent, args.seed)
     partitions = partition_episode_specs(specs, args.workers)
+    source_receipts = {
+        "engine": engine_receipt(args.engine_dir),
+        "baseline": agent_receipt(args.baseline),
+        "opponents": {
+            name: agent_receipt(directory) for name, directory in opponents
+        },
+    }
     config = {"engine_dir": str(args.engine_dir.resolve()), "baseline": str(args.baseline.resolve()),
               "opponents": [name for name, _ in opponents], "seed": args.seed, "max_steps": args.max_steps,
-              "workers": args.workers, "output_dir": str(args.output_dir.resolve())}
-    (args.output_dir / "schema.json").write_text(json.dumps(SCHEMA.to_dict(), sort_keys=True, indent=2) + "\n", encoding="ascii")
+              "workers": args.workers, "output_dir": str(args.output_dir.resolve()),
+              "source_receipts": source_receipts}
+    schema_path = args.output_dir / "schema.json"
+    schema_path.write_text(
+        json.dumps(SCHEMA.to_dict(), sort_keys=True, indent=2) + "\n",
+        encoding="ascii",
+    )
     context = mp.get_context("spawn")
     queue = context.Queue()
     processes = [context.Process(target=_worker, args=(worker_id, partition, config, queue))
@@ -296,6 +415,24 @@ def main() -> None:
         if process.exitcode != 0:
             raise RuntimeError("worker %s exited with code %s" % (process.pid, process.exitcode))
     manifest = build_manifest(config, results, len(specs))
+    for shard in manifest["shards"]:
+        shard_path = args.output_dir / shard["path"]
+        shard["bytes"] = shard_path.stat().st_size
+        shard["sha256"] = file_sha256(shard_path)
+    manifest["schema"] = {
+        "path": "schema.json",
+        "bytes": schema_path.stat().st_size,
+        "sha256": file_sha256(schema_path),
+        "version": SCHEMA.version,
+    }
+    manifest["dataset_sha256"] = canonical_sha256({
+        "schedule_sha256": manifest["schedule_sha256"],
+        "schema_sha256": manifest["schema"]["sha256"],
+        "shards": [
+            {"path": row["path"], "bytes": row["bytes"], "sha256": row["sha256"]}
+            for row in manifest["shards"]
+        ],
+    })
     (args.output_dir / "manifest.json").write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="ascii")
     print(json.dumps({"episodes": len(specs), "records": manifest["record_count"], "status_counts": manifest["status_counts"]}, sort_keys=True))
 

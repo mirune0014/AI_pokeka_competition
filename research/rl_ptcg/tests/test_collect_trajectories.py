@@ -1,8 +1,13 @@
 import unittest
+from pathlib import Path
+import sys
+import types
+from unittest.mock import patch
 
 from research.rl_ptcg.collect_trajectories import (
     build_episode_specs,
     build_manifest,
+    collect_episode,
     label_terminal_records,
     partition_episode_specs,
     terminal_reward,
@@ -15,10 +20,35 @@ def observation():
 
 
 class CollectTrajectoryTests(unittest.TestCase):
+    def test_collect_episode_passes_the_recorded_seed_to_engine(self):
+        captured = {}
+        game = types.ModuleType("cg.game")
+
+        def battle_start(_left, _right, *, seed):
+            captured["seed"] = seed
+            return {"current": {"result": 0}, "select": {"option": []}}, object()
+
+        game.battle_start = battle_start
+        game.battle_select = lambda action: None
+        game.battle_finish = lambda: None
+        package = types.ModuleType("cg")
+        package.__path__ = []
+        spec = {
+            "episode_id": "seed-proof", "seed": 4242, "trainee_seat": 0,
+            "opponent": "mirror", "opponent_dir": "opponent",
+        }
+        with patch.dict(sys.modules, {"cg": package, "cg.game": game}), patch(
+            "research.rl_ptcg.collect_trajectories.load_agent", return_value=object()
+        ), patch(
+            "research.rl_ptcg.collect_trajectories.read_deck", return_value=[1] * 60
+        ):
+            collect_episode(spec, str(Path("baseline")), 1)
+        self.assertEqual(4242, captured["seed"])
+
     def test_schedule_is_deterministic_balanced_and_partitioned(self):
         specs = build_episode_specs([("a", "one"), ("b", "two")], 3, 19)
         self.assertEqual([0, 1, 0, 0, 1, 0], [item["trainee_seat"] for item in specs])
-        self.assertEqual([19, 20, 21, 22, 23, 24], [item["seed"] for item in specs])
+        self.assertEqual([19, 19, 20, 21, 21, 22], [item["seed"] for item in specs])
         shards = partition_episode_specs(specs, 2)
         self.assertEqual([0, 2, 4], [item["episode_number"] for item in shards[0]])
         self.assertEqual([1, 3, 5], [item["episode_number"] for item in shards[1]])

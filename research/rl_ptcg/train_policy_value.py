@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
+from functools import partial
 from hashlib import blake2b
 import json
 import math
@@ -13,13 +14,17 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 try:
+    from .checkpointing import atomic_torch_save, capture_rng_state, restore_rng_state, seed_cpu
     from .encoding import SCHEMA
     from .policy_value import DEFAULT_MATCHUP_NAMES, ModelConfig, PolicyValueNet, greedy_selection, selection_nll
     from .trajectory import TrajectoryRecord, read_jsonl
+    from .trajectory_validation import validate_rule_trajectory_dataset
 except ImportError:
+    from checkpointing import atomic_torch_save, capture_rng_state, restore_rng_state, seed_cpu
     from encoding import SCHEMA
     from policy_value import DEFAULT_MATCHUP_NAMES, ModelConfig, PolicyValueNet, greedy_selection, selection_nll
     from trajectory import TrajectoryRecord, read_jsonl
+    from trajectory_validation import validate_rule_trajectory_dataset
 
 
 def action_indices(action) -> list[int]:
@@ -57,7 +62,12 @@ def deck_signature(record: TrajectoryRecord) -> str:
 
 
 def validation_record(record: TrajectoryRecord, fraction: float, group: str) -> bool:
-    key = record.episode_id if group == "episode" else deck_signature(record)
+    if group == "episode":
+        key = record.episode_id
+    elif group == "seed":
+        key = "seed:%s:%s" % (record.opponent or record.matchup or "unknown", record.seed)
+    else:
+        key = deck_signature(record)
     return validation_episode(key, fraction)
 
 
@@ -102,7 +112,7 @@ class Records(Dataset):
         return self.records[index]
 
 
-def collate(records: list[TrajectoryRecord]) -> dict:
+def collate(records: list[TrajectoryRecord], *, use_opponent_features: bool = True) -> dict:
     max_options = max(len(record.option_vectors) for record in records)
     state_size = len(SCHEMA.state_feature_names)
     option_size = len(SCHEMA.option_feature_names)
@@ -123,7 +133,10 @@ def collate(records: list[TrajectoryRecord]) -> dict:
         state[row] = torch.tensor(record.state_vector, dtype=torch.float32)
         count = len(record.option_vectors)
         options[row, :count] = torch.tensor(record.option_vectors, dtype=torch.float32)
-        mask[row, :count] = True
+        legal_mask = record.legal_action_mask or []
+        if len(legal_mask) != count or not any(legal_mask):
+            raise ValueError("trajectory legal_action_mask is empty or mismatched")
+        mask[row, :count] = torch.tensor(legal_mask, dtype=torch.bool)
         rules[row, :count] = torch.tensor(rule_features(record.rule_scores, count), dtype=torch.float32)
         rewards[row] = float(record.reward or 0.0)
         value_weights[row] = float(record.value_weight)
@@ -133,8 +146,9 @@ def collate(records: list[TrajectoryRecord]) -> dict:
             and set(action_indices(record.selected_action)) != set(action_indices(record.rule_action))
         )
         selections.append(action_indices(record.selected_action) if record.policy_target else [])
-        matchup_ids[row] = matchup_index(record.matchup or record.opponent)
-        if record.opponent_deck:
+        if use_opponent_features:
+            matchup_ids[row] = matchup_index(record.matchup or record.opponent)
+        if use_opponent_features and record.opponent_deck:
             deck = [int(card_id) for card_id in record.opponent_deck[:60]]
             opponent_decks[row, :len(deck)] = torch.tensor(deck, dtype=torch.long)
     return {
@@ -236,9 +250,13 @@ def run_epoch(model, loader, device, optimizer, policy_weight, value_weight,
     }
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", action="append", type=Path, required=True)
+    parser.add_argument(
+        "--data-manifest", type=Path,
+        help="Required by the isolated IL→RL path; accepts local rule trajectories only.",
+    )
     parser.add_argument("--validation-data", action="append", type=Path, default=[],
                         help="Optional external trajectory files/directories used only for validation.")
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -251,8 +269,8 @@ def main():
     parser.add_argument("--changed-policy-weight", type=float, default=1.0)
     parser.add_argument("--best-metric", choices=("loss", "policy_loss", "value_loss"), default="value_loss")
     parser.add_argument("--validation-fraction", type=float, default=0.15)
-    parser.add_argument("--validation-group", choices=("episode", "deck"), default="episode",
-                        help="Keep whole deck signatures together to measure deck generalization.")
+    parser.add_argument("--validation-group", choices=("episode", "seed", "deck"), default="episode",
+                        help="Keep episodes, paired opponent/seed cells, or deck signatures together.")
     parser.add_argument("--exclude-opponent", action="append", default=[],
                         help="Drop a labeled opponent from training; may be repeated.")
     parser.add_argument("--seed", type=int, default=0)
@@ -267,19 +285,35 @@ def main():
     parser.add_argument("--rule-prior-scale", type=float, default=1.0)
     parser.add_argument("--residual-logit-cap", type=float, default=1.0)
     parser.add_argument("--ignore-opponent-deck", action="store_true")
+    parser.add_argument(
+        "--ignore-opponent-features", action="store_true",
+        help="Keep opponent name/deck only as metadata; never feed either to the model.",
+    )
     parser.add_argument("--patience", type=int, default=5)
     parser.add_argument("--min-epochs", type=int, default=5)
-    args = parser.parse_args()
-    random.seed(args.seed)
-    torch.manual_seed(args.seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(args.seed)
+    parser.add_argument("--resume-checkpoint", type=Path)
+    parser.add_argument("--dry-run", action="store_true")
+    return parser
+
+
+def train(args: argparse.Namespace) -> dict:
+    if args.epochs < 1 or args.batch_size < 1 or args.learning_rate <= 0.0:
+        raise ValueError("epochs, batch-size, and learning-rate must be positive")
+    if args.resume_checkpoint and args.dry_run:
+        raise ValueError("--resume-checkpoint and --dry-run cannot be combined")
+    manifest_receipt = None
+    if args.data_manifest:
+        manifest_receipt = validate_rule_trajectory_dataset(args.data_manifest)
+        data_roots = {path.resolve() for path in args.data}
+        if args.data_manifest.resolve().parent not in data_roots:
+            raise ValueError("data-manifest parent must be one of the --data directories")
+    seed_cpu(args.seed)
     records = load_records(args.data, args.max_records)
     if args.exclude_opponent:
         excluded = set(args.exclude_opponent)
         records = [record for record in records if (record.opponent or "unknown") not in excluded]
     if not records:
-        parser.error("no trajectory records found")
+        raise ValueError("no trajectory records found")
     if args.validation_data:
         train_records = records
         valid_records = load_records(args.validation_data, None)
@@ -295,7 +329,7 @@ def main():
         ]
         validation_group_name = args.validation_group
     if not train_records or not valid_records:
-        parser.error("train/validation split is empty")
+        raise ValueError("train/validation split is empty")
     split_summary = {
         "records": len(records), "train_records": len(train_records),
         "validation_records": len(valid_records), "validation_group": validation_group_name,
@@ -319,28 +353,96 @@ def main():
         rule_prior_scale=args.rule_prior_scale,
         residual_logit_cap=args.residual_logit_cap,
     )
+    training_contract = {
+        "algorithm": (
+            "rule_policy_behavior_cloning_and_terminal_value"
+            if manifest_receipt is not None
+            else "unverified_policy_value_training"
+        ),
+        "data": [str(path.resolve()) for path in args.data],
+        "data_manifest": manifest_receipt,
+        "seed": args.seed,
+        "validation_fraction": args.validation_fraction,
+        "validation_group": validation_group_name,
+        "validation_data": [str(path.resolve()) for path in args.validation_data],
+        "excluded_opponents": sorted(args.exclude_opponent),
+        "policy_weight": args.policy_weight,
+        "changed_policy_weight": args.changed_policy_weight,
+        "value_weight": args.value_weight,
+        "best_metric": args.best_metric,
+        "ignore_opponent_deck": args.ignore_opponent_deck,
+        "ignore_opponent_features": args.ignore_opponent_features,
+        "opponent_identity_model_features": not args.ignore_opponent_features,
+        "exact_opponent_deck_model_features": not (
+            args.ignore_opponent_features or args.ignore_opponent_deck
+        ),
+        "rule_prior_scale": args.rule_prior_scale,
+        "residual_logit_cap": args.residual_logit_cap,
+        "batch_size": args.batch_size,
+        "learning_rate": args.learning_rate,
+        "weight_decay": args.weight_decay,
+        "device": args.device,
+        "gold_action_labels": False if manifest_receipt is not None else None,
+        "replay_action_labels": False if manifest_receipt is not None else None,
+    }
+    preflight = {
+        "stage": "il",
+        "dry_run": bool(args.dry_run),
+        "split": split_summary,
+        "model_config": config.to_dict(),
+        "training": training_contract,
+    }
+    if args.dry_run:
+        print(json.dumps(preflight, sort_keys=True), flush=True)
+        return preflight
+
+    if args.output_dir.exists() and any(args.output_dir.iterdir()) and not args.resume_checkpoint:
+        raise FileExistsError("IL output directory is not empty; use --resume-checkpoint")
     device = torch.device(args.device)
     model = PolicyValueNet(config).to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay
     )
     generator = torch.Generator().manual_seed(args.seed)
+    collate_records = partial(
+        collate, use_opponent_features=not args.ignore_opponent_features
+    )
     train_loader = DataLoader(
         Records(train_records), batch_size=args.batch_size, shuffle=True,
-        collate_fn=collate, num_workers=0, generator=generator,
+        collate_fn=collate_records, num_workers=0, generator=generator,
     )
     valid_loader = DataLoader(
         Records(valid_records), batch_size=args.batch_size, shuffle=False,
-        collate_fn=collate, num_workers=0,
+        collate_fn=collate_records, num_workers=0,
     )
     args.output_dir.mkdir(parents=True, exist_ok=True)
     (args.output_dir / "split_summary.json").write_text(
         json.dumps(split_summary, indent=2, sort_keys=True) + "\n", encoding="ascii"
     )
-    history = []
+    history: list[dict] = []
     best_loss = math.inf
     stale_epochs = 0
-    for epoch in range(1, args.epochs + 1):
+    start_epoch = 1
+    if args.resume_checkpoint:
+        payload = torch.load(args.resume_checkpoint, map_location=device, weights_only=False)
+        if payload.get("schema") != SCHEMA.to_dict():
+            raise ValueError("resume checkpoint schema mismatch")
+        if payload.get("model_config") != config.to_dict():
+            raise ValueError("resume checkpoint model configuration mismatch")
+        if payload.get("training") != training_contract:
+            raise ValueError("resume checkpoint training contract mismatch")
+        if not isinstance(payload.get("optimizer_state"), dict):
+            raise ValueError("resume checkpoint optimizer state is missing")
+        model.load_state_dict(payload["model_state"], strict=True)
+        optimizer.load_state_dict(payload["optimizer_state"])
+        history = list(payload.get("history") or [])
+        best_loss = float(payload.get("best_loss", math.inf))
+        stale_epochs = int(payload.get("stale_epochs", 0))
+        start_epoch = int(payload["epoch"]) + 1
+        restore_rng_state(payload.get("rng_state") or {}, generator)
+        if int(payload["epoch"]) >= args.min_epochs and stale_epochs >= args.patience:
+            start_epoch = args.epochs + 1
+    for epoch in range(start_epoch, args.epochs + 1):
         train_metrics = run_epoch(
             model, train_loader, device, optimizer, args.policy_weight, args.value_weight,
             args.changed_policy_weight, True
@@ -351,36 +453,29 @@ def main():
         )
         row = {"epoch": epoch, "train": train_metrics, "validation": valid_metrics}
         history.append(row)
+        candidate_metric = valid_metrics[args.best_metric]
+        improved = candidate_metric < best_loss
+        if improved:
+            best_loss = candidate_metric
+            stale_epochs = 0
+        else:
+            stale_epochs += 1
         checkpoint = {
             "model_config": config.to_dict(),
             "model_state": model.state_dict(),
+            "optimizer_state": optimizer.state_dict(),
             "schema": SCHEMA.to_dict(),
             "epoch": epoch,
             "metrics": row,
-            "training": {
-                "data": [str(path) for path in args.data],
-                "seed": args.seed,
-                "validation_fraction": args.validation_fraction,
-                "validation_group": validation_group_name,
-                "validation_data": [str(path) for path in args.validation_data],
-                "excluded_opponents": sorted(args.exclude_opponent),
-                "policy_weight": args.policy_weight,
-                "changed_policy_weight": args.changed_policy_weight,
-                "value_weight": args.value_weight,
-                "best_metric": args.best_metric,
-                "ignore_opponent_deck": args.ignore_opponent_deck,
-                "rule_prior_scale": args.rule_prior_scale,
-                "residual_logit_cap": args.residual_logit_cap,
-            },
+            "training": training_contract,
+            "history": history,
+            "best_loss": best_loss,
+            "stale_epochs": stale_epochs,
+            "rng_state": capture_rng_state(generator),
         }
-        torch.save(checkpoint, args.output_dir / ("checkpoint_%04d.pt" % epoch))
-        candidate_metric = valid_metrics[args.best_metric]
-        if candidate_metric < best_loss:
-            best_loss = candidate_metric
-            stale_epochs = 0
-            torch.save(checkpoint, args.output_dir / "best.pt")
-        else:
-            stale_epochs += 1
+        atomic_torch_save(checkpoint, args.output_dir / ("checkpoint_%04d.pt" % epoch))
+        if improved:
+            atomic_torch_save(checkpoint, args.output_dir / "best.pt")
         (args.output_dir / "history.json").write_text(
             json.dumps(history, indent=2, sort_keys=True), encoding="ascii"
         )
@@ -388,7 +483,19 @@ def main():
         if epoch >= args.min_epochs and stale_epochs >= args.patience:
             print("early stopping after %d stale epochs" % stale_epochs)
             break
-    print("best validation %s" % args.best_metric, best_loss)
+    result = {
+        "stage": "il",
+        "completed_epoch": 0 if not history else history[-1]["epoch"],
+        "best_metric": args.best_metric,
+        "best_validation": best_loss,
+        "output_dir": str(args.output_dir.resolve()),
+    }
+    print(json.dumps(result, sort_keys=True))
+    return result
+
+
+def main():
+    train(build_parser().parse_args())
 
 
 if __name__ == "__main__":

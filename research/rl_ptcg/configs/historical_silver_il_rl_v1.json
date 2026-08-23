@@ -1,0 +1,63 @@
+{
+  "schema_version": "ptcg-isolated-il-rl-pipeline-v1",
+  "seed": 20260824,
+  "output_dir": "_local_generated/analysis_outputs/rl_ptcg_il_rl/historical_silver_v1",
+  "engine_dir": "_local_generated/analysis_outputs/cynthia_v9_vs_v11_poffin_role_selection_20260713/seeded_engine",
+  "expected_engine_tree_sha256": "586B92FDEA892CBB147D4C6A113575CCD98E4FC90528BABB6E8F7294D0CBEBF2",
+  "baseline": {
+    "path": "archaludon/baseline/historical_silver_archaludon_54495224",
+    "expected_sha256": {
+      "main.py": "F4B578453C9D953BE94885144DD50E05DBA4510DF3340BE27ADE07495896046E",
+      "deck.csv": "08421AE98D080A1EE3BA28F93DA0A99C79287A2BC6F57529FDA2E4CA56CC7C6A"
+    }
+  },
+  "evaluation_anchor": {
+    "path": "opponents/isolated_rule_agents/orbit_transfer_archaludon_20260715/baseline_exact"
+  },
+  "opponents": [
+    {
+      "name": "alakazam_public",
+      "path": "opponents/meta_agents/alakazam_psychic_public_simple"
+    },
+    {
+      "name": "great_tusk_crustle_public",
+      "path": "opponents/meta_agents/great_tusk_crustle_public"
+    }
+  ],
+  "collection": {
+    "games_per_opponent": 8,
+    "workers": 1,
+    "max_steps": 1000
+  },
+  "il": {
+    "epochs": 20,
+    "batch_size": 256,
+    "learning_rate": 0.0003,
+    "weight_decay": 0.0001,
+    "value_weight": 0.5,
+    "policy_weight": 1.0,
+    "validation_fraction": 0.2,
+    "validation_group": "seed",
+    "patience": 5,
+    "min_epochs": 5
+  },
+  "rl": {
+    "epochs": 5,
+    "games_per_epoch": 8,
+    "learning_rate": 0.00001,
+    "weight_decay": 0.0001,
+    "value_coefficient": 0.5,
+    "entropy_coefficient": 0.01,
+    "max_grad_norm": 1.0,
+    "max_steps": 1000
+  },
+  "safety": {
+    "teacher_source": "historical_silver_local_rule_trajectory",
+    "gold_action_labels": false,
+    "replay_action_labels": false,
+    "upper_tier_replay_usage": "diagnostics_and_evaluation_only",
+    "device": "cpu",
+    "opponent_identity_model_features": false,
+    "exact_opponent_deck_model_features": false
+  }
+}
