@@ -45,6 +45,46 @@ class CollectTrajectoryTests(unittest.TestCase):
             collect_episode(spec, str(Path("baseline")), 1)
         self.assertEqual(4242, captured["seed"])
 
+    def test_optional_empty_rule_action_is_value_only(self):
+        game = types.ModuleType("cg.game")
+        initial = {
+            "current": {"yourIndex": 0, "result": -1, "players": [{}, {}]},
+            "select": {"minCount": 0, "maxCount": 1, "option": [{"type": 1}]},
+        }
+        terminal = {
+            "current": {"yourIndex": 0, "result": 0, "players": [{}, {}]},
+            "select": {"option": []},
+        }
+
+        game.battle_start = lambda _left, _right, *, seed: (initial, object())
+
+        def battle_select(action):
+            self.assertEqual([], action)
+            return terminal
+
+        game.battle_select = battle_select
+        game.battle_finish = lambda: None
+        package = types.ModuleType("cg")
+        package.__path__ = []
+        trainee = lambda _observation: []
+        opponent = lambda _observation: [0]
+        spec = {
+            "episode_id": "optional-empty", "seed": 7, "trainee_seat": 0,
+            "opponent": "mirror", "opponent_dir": "opponent",
+        }
+        with patch.dict(sys.modules, {"cg": package, "cg.game": game}), patch(
+            "research.rl_ptcg.collect_trajectories.load_agent",
+            side_effect=[trainee, opponent],
+        ), patch(
+            "research.rl_ptcg.collect_trajectories.read_deck", return_value=[1] * 60
+        ):
+            records, summary = collect_episode(spec, str(Path("baseline")), 2)
+        self.assertEqual("complete", summary["status"])
+        self.assertEqual(1, len(records))
+        self.assertFalse(records[0].policy_target)
+        self.assertIsNone(records[0].rule_action)
+        self.assertIsNone(records[0].selected_action)
+
     def test_schedule_is_deterministic_balanced_and_partitioned(self):
         specs = build_episode_specs([("a", "one"), ("b", "two")], 3, 19)
         self.assertEqual([0, 1, 0, 0, 1, 0], [item["trainee_seat"] for item in specs])

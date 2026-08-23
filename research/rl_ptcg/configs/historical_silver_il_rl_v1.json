@@ -3,7 +3,7 @@
   "seed": 20260824,
   "output_dir": "_local_generated/analysis_outputs/rl_ptcg_il_rl/historical_silver_v1",
   "engine_dir": "_local_generated/analysis_outputs/cynthia_v9_vs_v11_poffin_role_selection_20260713/seeded_engine",
-  "expected_engine_tree_sha256": "586B92FDEA892CBB147D4C6A113575CCD98E4FC90528BABB6E8F7294D0CBEBF2",
+  "expected_engine_tree_sha256": "DAAD95164512EA3F210B4679840FE2CD631300044A6E5F49C41642EABD823089",
   "baseline": {
     "path": "archaludon/baseline/historical_silver_archaludon_54495224",
     "expected_sha256": {

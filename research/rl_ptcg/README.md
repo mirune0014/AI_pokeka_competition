@@ -31,10 +31,12 @@ features, current legal options, and the Historical-Silver rule scores.
 The old historical PPO experiment under `research/experiments/...` is not an
 execution dependency: its ignored frozen teacher/engine inputs no longer exist
 in this worktree. Supply the checked seeded engine as a config path or with
-`--engine-dir`. Preflight requires the historical canonical tree SHA-256
-`586B92FDEA892CBB147D4C6A113575CCD98E4FC90528BABB6E8F7294D0CBEBF2`
-over sorted `relative_path\0size\0UPPERCASE_file_sha256\n` rows, and reports a
-missing external artifact without writing anything.
+`--engine-dir`. Preflight requires the stable runtime/source tree SHA-256
+`DAAD95164512EA3F210B4679840FE2CD631300044A6E5F49C41642EABD823089`
+over 11 sorted `relative_path\0size\0UPPERCASE_file_sha256\n` rows, and reports
+a missing external artifact without writing anything. Interpreter-generated
+`__pycache__` files are deliberately excluded; the older historical 26-row
+tree receipt included cache artifacts and is not a portable preflight.
 
 From the repository root, inspect the exact plan first (no output or training):
 

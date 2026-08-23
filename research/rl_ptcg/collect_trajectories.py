@@ -26,10 +26,15 @@ from ptcg_common import ensure_engine_on_path, load_agent, pushd, read_deck
 
 try:
     from .encoding import SCHEMA
-    from .trajectory import TrajectoryRecord, make_record, write_jsonl
+    from .trajectory import TrajectoryRecord, make_record, raw_action_indices, write_jsonl
 except ImportError:
     from research.rl_ptcg.encoding import SCHEMA
-    from research.rl_ptcg.trajectory import TrajectoryRecord, make_record, write_jsonl
+    from research.rl_ptcg.trajectory import (
+        TrajectoryRecord,
+        make_record,
+        raw_action_indices,
+        write_jsonl,
+    )
 
 
 def parse_opponent(value: str) -> tuple[str, Path]:
@@ -59,9 +64,12 @@ def canonical_tree_sha256(directory: Path) -> str:
     """Hash sorted ``path NUL size NUL UPPER_SHA LF`` receipt rows."""
     root = directory.resolve()
     files = sorted(
-        path
-        for path in root.rglob("*")
-        if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
+        (
+            path
+            for path in root.rglob("*")
+            if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
+        ),
+        key=lambda path: path.relative_to(root).as_posix(),
     )
     rows = [
         "%s\0%d\0%s\n"
@@ -255,12 +263,27 @@ def collect_episode(spec: dict[str, Any], baseline_dir: str, max_steps: int) -> 
                 if player == trainee_seat:
                     # This call is intentionally first: baseline tracking globals update here.
                     action = trainee(observation)
-                    scores = _rule_scores(trainee, observation)
-                    records.append(make_record(
-                        observation, episode_id, len(records), scores, action, action,
-                        matchup=str(spec["opponent"]), opponent=str(spec["opponent"]),
-                        opponent_deck=opponent_deck, seed=seed,
-                    ))
+                    indices = raw_action_indices(action)
+                    if indices is None:
+                        raise ValueError("rule agent returned a non-index action")
+                    if indices:
+                        scores = _rule_scores(trainee, observation)
+                        records.append(make_record(
+                            observation, episode_id, len(records), scores, action, action,
+                            matchup=str(spec["opponent"]), opponent=str(spec["opponent"]),
+                            opponent_deck=opponent_deck, seed=seed,
+                        ))
+                    else:
+                        # minCount=0 prompts make [] a legal engine action, but
+                        # the current option scorer has no STOP/count head. Keep
+                        # the public state for terminal-value learning without
+                        # pretending that an empty selection is a policy label.
+                        records.append(make_record(
+                            observation, episode_id, len(records), (), None, None,
+                            matchup=str(spec["opponent"]), opponent=str(spec["opponent"]),
+                            opponent_deck=opponent_deck, seed=seed,
+                            policy_target=False,
+                        ))
                 else:
                     action = opponent(observation)
                     records.append(make_record(

@@ -48,6 +48,9 @@ def make_engine(path: Path) -> None:
     )
     (cg / "api.py").write_text("# seeded wrapper\n", encoding="ascii")
     (cg / "cg.dll").write_bytes(b"seeded-test-engine")
+    # Keep a mixed-case filename so receipt order cannot silently depend on
+    # Windows Path ordering/normalization.
+    (cg / "Export.lib").write_bytes(b"seeded-test-import-library")
 
 
 def observation(seat: int) -> dict:
@@ -338,7 +341,10 @@ class IsolatedIlRlPipelineTests(unittest.TestCase):
                     path.stat().st_size,
                     file_sha256(path).upper(),
                 )
-                for path in sorted(item for item in engine.rglob("*") if item.is_file())
+                for path in sorted(
+                    (item for item in engine.rglob("*") if item.is_file()),
+                    key=lambda item: item.relative_to(engine).as_posix(),
+                )
             )
             self.assertEqual(
                 hashlib.sha256(receipt_rows.encode("utf-8")).hexdigest().upper(),
